@@ -579,11 +579,22 @@ if(STRATA_SYCL_QWEN35)
   target_compile_definitions(strata PRIVATE STRATA_HAVE_QWEN35=1)
 endif()
 
+# 0.2.32 (the kquants on Battlemage): the grouped expert products against the current path on a GGUF's real expert matrices.  Built only on
+# request (cmake --build <dir> --target xmx_kq_parity), in the release configuration: the same Gemm::f16 route as strata.exe.
+add_executable(xmx_kq_parity EXCLUDE_FROM_ALL src/prefill/xmx_kq_parity.cpp)
+target_link_libraries(xmx_kq_parity PRIVATE strata_prefill strata_engine strata_kernels)
+
 # --- the kernel parity self-tests (each runs on the card and compares against a CPU reference) ---------------------
 if(STRATA_SYCL_PARITY)   # (the option is declared above, next to STRATA_OWN_CPU_QUANT: it decides whether ggml is configured)
   enable_testing()
   add_executable(bmg_expert_window_plan_test src/prefill/bmg_expert_window_plan_test.cpp)
   add_test(NAME bmg_expert_window_plan_test COMMAND bmg_expert_window_plan_test)
+  add_executable(kq_group_test src/prefill/kq_group_test.cpp)
+  target_link_libraries(kq_group_test PRIVATE strata_includes)
+  if(STRATA_SYCL_NO_ONEMKL)   # the gate's default follows the build's per-expert GEMM (kq_group.hpp)
+    target_compile_definitions(kq_group_test PRIVATE STRATA_SYCL_NO_ONEMKL=1)
+  endif()
+  add_test(NAME kq_group_test COMMAND kq_group_test)
   add_test(NAME bmg_expert_defaults_test COMMAND ${CMAKE_COMMAND} -E env
     --unset=STRATA_SYCL_BMG_ROUTED_EXPERTS --unset=STRATA_SYCL_BMG_EXPERT_WINDOW
     $<TARGET_FILE:bmg_expert_window_plan_test> experts auto)
@@ -885,6 +896,8 @@ if(STRATA_SYCL_PARITY)   # (the option is declared above, next to STRATA_OWN_CPU
   add_executable(dflash2_bench ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/dflash2_bench.cpp)   # DF2-SYCL: the DFlash2 Q4_0 drafter round on an Arc, kernel checks
   target_link_libraries(dflash2_bench PRIVATE strata_kernels)
   add_executable(dense_bench ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/dense_bench.cpp)   # the decode window's dense GEMVs, graph, hash
+  add_executable(dense_bench_ornith ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/dense_bench_ornith.cpp)   # Ornith shapes/formats
+  target_link_libraries(dense_bench_ornith PRIVATE strata_kernels)
   target_link_libraries(dense_bench PRIVATE strata_kernels)
   add_executable(mmvq_sg_bench ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/mmvq_sg_bench.cpp)   # SIMD16 vs 32 decode mmvq
   target_link_libraries(mmvq_sg_bench PRIVATE strata_kernels)
