@@ -369,9 +369,9 @@ struct RowSel {
     const int32_t* cell = nullptr;   // device [T]
     const int32_t* slot = nullptr;   // device [T]
     const int32_t* delta = nullptr;  // device [T]
-    int8_t* const* kq = nullptr;        // device [n_sessions]: this layer's S8 K / V base of each session
+    int8_t* const* kq = nullptr;        // device [n_sessions]: this layer's Q4 K / V base of each session
     int8_t* const* vq = nullptr;
-    sycl::half* const* ksc = nullptr;   // 4 scales per 256-dim row (64 dims each)
+    sycl::half* const* ksc = nullptr;   // 8 scales per 256-dim row (32 dims each)
     sycl::half* const* vsc = nullptr;
     int64_t store_base = -1;            // prep: store row t at store_base + t (a scratch); -1: at its cell
 };
@@ -439,11 +439,10 @@ void k_attn_prep(const float* qg, const float* kx, const float* vx, const float*
     }
 }
 
-/// The S8 cache write: the T x HKV rows of the half scratch (`ksh` / `vsh`, row t * HKV + kh) into the sessions'
-/// int8 K / V at cells *pos0 + t (or rs.cell[t]) with 4 half scales per 256-dim row (64 dims each).  `same_src`: the
-/// source is a cache-shaped half array at the same cells (the parity hooks' input).  grid (1, T, HKV), block 256.
-void k_kv_q8(const sycl::half* ksh, const sycl::half* vsh, const int32_t* pos0, int HKV, int ctx, int HD, RowSel rs,
-             int8_t* kq, sycl::half* ksc, int8_t* vq, sycl::half* vsc, float* sh, bool same_src) {
+/// Pack head-major FP16 scratch [HKV, T, HD] into the Q4 cache at each
+/// session's destination cell. Each group of 32 values has one FP16 scale.
+void k_kv_q4(const sycl::half* ksh, const sycl::half* vsh, const int32_t* pos0, int HKV, int ctx, int HD, RowSel rs,
+             int8_t* kq, sycl::half* ksc, int8_t* vq, sycl::half* vsc, float* sh) {
     auto it = sycl::ext::oneapi::this_work_item::get_nd_item<3>();
     const int t = it.get_group(1), kh = it.get_group(2), j = it.get_local_id(2);
     const int cell = rs.cell ? rs.cell[t] : *pos0 + t;
@@ -454,7 +453,8 @@ void k_kv_q8(const sycl::half* ksh, const sycl::half* vsh, const int32_t* pos0, 
         vsc = rs.vsc[rs.slot[t]];
     }
     const int ng = HD / 32;
-    const size_t s = same_src ? ((size_t) kh * ctx + cell) * HD : ((size_t) t * HKV + kh) * HD;
+    // The kernel launches one group per (token, KV head). T can differ from ctx.
+    const size_t s = (size_t(kh) * it.get_group_range(1) + t) * HD;
     const size_t d = ((size_t) kh * ctx + cell) * (HD / 2);
     const size_t si = ((size_t) kh * ctx + cell) * ng;
     for (int pass = 0; pass < 2; ++pass) {
@@ -2844,7 +2844,7 @@ struct Engine {
     int32_t* ami;
     int n_chunk = 0, att_rows = 0;   // attention partials: att_rows query rows x n_chunk chunks
     std::vector<float*> conv, S;   // per layer, the recurrent state
-    std::vector<int8_t*> kq8, vq8;    // per layer: S8 K / V caches; the MTP block's at index n_layers
+    std::vector<int8_t*> kq8, vq8;    // per layer: Q4 K / V caches; the MTP block's at index n_layers
     std::vector<sycl::half*> ksc8, vsc8; // ... and their scales (4 halfs per 256-dim row)
     // verify windows (T <= kVerify): the GDN inputs of every row per layer, kept for the commit
     static constexpr int kVerify = 8;
@@ -2914,7 +2914,7 @@ struct Engine {
     float **d_conv_tab = nullptr, **d_S_tab = nullptr;
     int8_t **d_kq_tab = nullptr, **d_vq_tab = nullptr;
     sycl::half **d_ksc_tab = nullptr, **d_vsc_tab = nullptr;
-    sycl::half *kscrat = nullptr, *vscrat = nullptr;   // the prep -> S8 write pass' T-row scratch
+    sycl::half *kscrat = nullptr, *vscrat = nullptr;   // the prep -> Q4 write pass' T-row scratch
     int32_t *d_rcell = nullptr, *d_rslot = nullptr, *d_rdelta = nullptr;   // [kVerify] the rows' cell / session / rotary offset
     // the GDN layers run a slot's rows in sequence: per group (a slot) its session, its first row and its row count
     int32_t *d_gslot = nullptr, *d_grow0 = nullptr, *d_gcnt = nullptr;
@@ -4774,7 +4774,7 @@ work-group size if needed.
                 auto gate_ct6 = gate;
                 auto ksh_ct7 = kscrat;
                 auto vsh_ct8 = vscrat;
-                RowSel ps = rs;   // the scratch carries every row; k_kv_q8 moves it to the sessions' cells
+                RowSel ps = rs;   // the scratch carries every row; k_kv_q4 moves it to the sessions' cells
                 ps.kq = nullptr;
                 ps.vq = nullptr;
                 ps.ksc = nullptr;
@@ -4805,7 +4805,7 @@ work-group size if needed.
                                 .get());
                     });
             });
-            {   // the half scratch -> the sessions' S8 cache (cells *pos0 + t, or a batch's own cells)
+            {   // the half scratch -> the sessions' Q4 cache (cells *pos0 + t, or a batch's own cells)
                 ((sycl::queue *)(st))->submit([&](sycl::handler &cgh) {
                     sycl::local_accessor<float, 1> sh_q8(sycl::range<1>(264), cgh);   // 256 values + 8 group scales
                     auto ksh_ct0 = kscrat;
@@ -4820,9 +4820,9 @@ work-group size if needed.
                         sycl::nd_range<3>(sycl::range<3>(1, T, HKV) * sycl::range<3>(1, 1, kThreads),
                                           sycl::range<3>(1, 1, kThreads)),
                         [=](sycl::nd_item<3> item_ct1) {
-                            k_kv_q8(ksh_ct0, vsh_ct1, dpos, hkv_ct6, ctx_ct7, HD, rs, kq_ct2, ks_ct4, vq_ct3,
+                            k_kv_q4(ksh_ct0, vsh_ct1, dpos, hkv_ct6, ctx_ct7, HD, rs, kq_ct2, ks_ct4, vq_ct3,
                                     vs_ct5,
-                                    sh_q8.get_multi_ptr<sycl::access::decorated::no>().get(), false);
+                                    sh_q8.get_multi_ptr<sycl::access::decorated::no>().get());
                         });
                 });
             }

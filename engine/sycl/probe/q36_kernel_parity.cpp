@@ -172,9 +172,23 @@ void driver_prep(sycl::queue& q,bool vision){const int T=3,H=16,HK=2,HD=256,ctx=
         for(int d=0;d<HD;++d){double v=buf[d];if(d<64){int pair=d<32?d:d-32,rp=vision?tab.p[(pos+t)*3+pair%3]:pos+t+7;double a=rp*std::pow(10000000.0,-2.0*pair/64);v=d<32?buf[d]*std::cos(a)-buf[d+32]*std::sin(a):buf[d-32]*std::sin(a)+buf[d]*std::cos(a);}if(isq){gq[(size_t(t)*H+h)*HD+d]=v;require(gate.p[(size_t(t)*H+h)*HD+d]==qg.p[(size_t(t)*H+h)*2*HD+HD+d],"attention prep gate copy");}else{size_t i=(size_t(h-H)*ctx+pos+t)*HD+d;gk[i]=v;gv[i]=vx.p[(size_t(t)*HK+h-H)*HD+d];}}}
     near(query.p,gq,vision?"M-RoPE query":"text RoPE query");near_h(kc.p,gk,vision?"M-RoPE key cache":"text RoPE key cache");near_h(vc.p,gv,"attention V cache");
 }
+// CPU reference for Q4 cache writes and the FP32 split-K reader.
+std::vector<double> q4_reference(const sycl::half* src, size_t n) {
+    std::vector<double> out(n);
+    for (size_t i = 0; i < n; i += 32) {
+        float peak = 0;
+        for (int j = 0; j < 32; ++j) peak = std::max(peak, std::abs(float(src[i+j])));
+        const float scale = peak > 0 ? peak / 7.f : 1.f;
+        const double stored = double(sycl::half(scale));
+        for (int j = 0; j < 32; ++j)
+            out[i+j] = std::round(float(src[i+j]) / scale) * stored;
+    }
+    return out;
+}
 void driver_attention(sycl::queue& q,int T,int pos){const int H=16,HK=2,HD=256,ctx=pos+T+1,chunks=(ctx+255)/256;const size_t n=size_t(T)*H*HD,kn=size_t(HK)*ctx*HD;Buf<float>query(q,n),gate(q,n),out(q,n),seq(q,n),part(q,size_t(T)*H*chunks*HD),pm(q,T*H*chunks),pl(q,T*H*chunks);Buf<sycl::half>k(q,kn),v(q,kn);Buf<int32_t>pp(q,T);for(size_t i=0;i<n;++i){query.p[i]=value(i,1.0f/256);gate.p[i]=value(i+17,1.0f/128);}for(size_t i=0;i<kn;++i){k.p[i]=sycl::half(value(i+37,1.0f/256));v.p[i]=sycl::half(value(i+71,1.0f/256));}for(int t=0;t<T;++t)pp.p[t]=pos+t;
     D::attention_split(&q,query.p,k.p,v.p,gate.p,pp.p,T,H,HK,ctx,part.p,pm.p,pl.p,out.p);for(int t=0;t<T;++t)D::attention_split(&q,query.p+size_t(t)*H*HD,k.p,v.p,gate.p+size_t(t)*H*HD,pp.p+t,1,H,HK,ctx,part.p,pm.p,pl.p,seq.p+size_t(t)*H*HD);q.wait_and_throw();bits(out.p,seq.p,n,"attention window/step");
-    std::vector<double>gold(n);for(int t=0;t<T;++t)for(int h=0;h<H;++h){int kv=h/(H/HK),npos=pos+t+1;std::vector<double>scores(npos);double mx=-INFINITY;for(int p=0;p<npos;++p){double s=0;for(int d=0;d<HD;++d)s+=double(query.p[(size_t(t)*H+h)*HD+d])double(k.p[(size_t(kv)*ctx+p)*HD+d]);mx=std::max(mx,scores[p]=s/16);}double sum=0;for(double& s:scores)sum+=s=std::exp(s-mx);for(int d=0;d<HD;++d){double num=0;for(int p=0;p<npos;++p)num+=scores[p]*double(v.p[(size_t(kv)*ctx+p)*HD+d]);size_t i=(size_t(t)*H+h)*HD+d;gold[i]=num/sum/(1+std::exp(-double(gate.p[i])));}}
+    const auto refk = q4_reference(k.p,kn), refv = q4_reference(v.p,kn);
+    std::vector<double>gold(n);for(int t=0;t<T;++t)for(int h=0;h<H;++h){int kv=h/(H/HK),npos=pos+t+1;std::vector<double>scores(npos);double mx=-INFINITY;for(int p=0;p<npos;++p){double s=0;for(int d=0;d<HD;++d)s+=double(query.p[(size_t(t)*H+h)*HD+d]) * refk[(size_t(kv)*ctx+p)*HD+d];mx=std::max(mx,scores[p]=s/16);}double sum=0;for(double& s:scores)sum+=s=std::exp(s-mx);for(int d=0;d<HD;++d){double num=0;for(int p=0;p<npos;++p)num+=scores[p]*refv[(size_t(kv)*ctx+p)*HD+d];size_t i=(size_t(t)*H+h)*HD+d;gold[i]=num/sum/(1+std::exp(-double(gate.p[i])));}}
     near(out.p,gold,"attention H16/HKV2 T="+std::to_string(T)+" pos="+std::to_string(pos));
 }
 #endif

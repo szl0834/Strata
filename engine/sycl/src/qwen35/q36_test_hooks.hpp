@@ -8,10 +8,10 @@ namespace strata::qwen35::test {
 void conv_sequence(sycl::queue*, float*, const float*, const float*, float*, int, int, float, int, bool);
 void gdn_sequence(sycl::queue*, float*, const float*, int, const float*, const float*, const float*, const float*, float, float*, int, int, int, bool);
 void gdn_sequence_columns(sycl::queue*, float*, const float*, int, const float*, const float*, const float*, const float*, float, float*, int, int, int);
-void attention_prepare(sycl::queue*, const float*, const float*, const float*, const float*, const float*, float*, float*, float*, float*, int, int, int, const int32_t*, int, float, float, const int32_t*, const int32_t*);
+void attention_prepare(sycl::queue*, const float*, const float*, const float*, const float*, const float*, float*, float*, sycl::half*, sycl::half*, int, int, int, const int32_t*, int, float, float, const int32_t*, const int32_t*);
 // Vh: [HD,P], Sh: [G,nt,ldp], out: [nt,H,HD] beginning at this KV head group.
 void attention_values_gemm(sycl::queue*, const sycl::half*, const sycl::half*, float*, int HD, int nt, int P, int ldp, int H, int G);
-void attention_split(sycl::queue*, const float*, const float*, const float*, const float*, const int32_t*, int, int, int, int, float*, float*, float*, float*);
+void attention_split(sycl::queue*, const float*, const sycl::half*, const sycl::half*, const float*, const int32_t*, int, int, int, int, float*, float*, float*, float*);
 }
 
 // Executes Engine::add_rms_post itself, including its real old/new verification
